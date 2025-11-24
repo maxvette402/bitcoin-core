@@ -59,7 +59,7 @@ async def destroying(obj, ctx):
 
 async def create_block_template(mining, stack, ctx, opts):
     """Call mining.createNewBlock() and return template, then call template.destroy() when stack exits."""
-    return await stack.enter_async_context(destroying((await mining.createNewBlock(opts)).result, ctx))
+    return await stack.enter_async_context(destroying((await mining.createNewBlock(ctx, opts)).result, ctx))
 
 async def wait_next_template(template, stack, ctx, opts):
     """Call template.waitNext() and return template, then call template.destroy() when stack exits."""
@@ -187,6 +187,18 @@ class IPCInterfaceTest(BitcoinTestFramework):
                 assert_equal(s, result_eval)
             self.log.debug("Destroy the Echo object")
             echo.destroy(ctx)
+        asyncio.run(capnp.run(async_routine()))
+
+    def run_deprecated_mining_test(self):
+        self.log.info("Running deprecated mining interface test")
+        async def async_routine():
+            ctx, init = await self.make_capnp_init_ctx()
+            self.log.debug("Calling deprecated makeMiningV2 should raise an error")
+            try:
+                await init.makeMiningV2()
+                assert False, "Expected an exception"
+            except capnp.KjException as e:
+                assert "Old mining interface" in str(e)
         asyncio.run(capnp.run(async_routine()))
 
     async def build_coinbase_test(self, template, ctx, miniwallet):
@@ -344,7 +356,7 @@ class IPCInterfaceTest(BitcoinTestFramework):
 
             current_block_height = self.nodes[0].getchaintips()[0]["height"]
             check_opts = self.capnp_modules['mining'].BlockCheckOptions()
-            async with destroying((await mining.createNewBlock(opts)).result, ctx) as template:
+            async with destroying((await mining.createNewBlock(ctx, opts)).result, ctx) as template:
                 block = await self.parse_and_deserialize_block(template, ctx)
                 balance = miniwallet.get_balance()
                 coinbase = await self.build_coinbase_test(template, ctx, miniwallet)
@@ -356,7 +368,7 @@ class IPCInterfaceTest(BitcoinTestFramework):
                 self.log.debug("Submit a block with a bad version")
                 block.nVersion = 0
                 block.solve()
-                check = await mining.checkBlock(block.serialize(), check_opts)
+                check = await mining.checkBlock(ctx, block.serialize(), check_opts)
                 assert_equal(check.result, False)
                 assert_equal(check.reason, "bad-version(0x00000000)")
                 submitted = (await template.submitSolution(ctx, block.nVersion, block.nTime, block.nNonce, coinbase.serialize())).result
@@ -366,7 +378,7 @@ class IPCInterfaceTest(BitcoinTestFramework):
                 block.solve()
 
                 self.log.debug("First call checkBlock()")
-                block_valid = (await mining.checkBlock(block.serialize(), check_opts)).result
+                block_valid = (await mining.checkBlock(ctx, block.serialize(), check_opts)).result
                 assert_equal(block_valid, True)
 
                 # The remote template block will be mutated, capture the original:
@@ -398,7 +410,7 @@ class IPCInterfaceTest(BitcoinTestFramework):
             miniwallet.rescan_utxos()
             assert_equal(miniwallet.get_balance(), balance + 1)
             self.log.debug("Check block should fail now, since it is a duplicate")
-            check = await mining.checkBlock(block.serialize(), check_opts)
+            check = await mining.checkBlock(ctx, block.serialize(), check_opts)
             assert_equal(check.result, False)
             assert_equal(check.reason, "inconclusive-not-best-prevblk")
 
@@ -407,6 +419,12 @@ class IPCInterfaceTest(BitcoinTestFramework):
     def run_test(self):
         self.run_echo_test()
         self.run_mining_test()
+
+        # Run at the end: the exception triggers a disconnect which causes a race
+        # in libmultiprocess thread cleanup. See:
+        # https://github.com/bitcoin-core/libmultiprocess/issues/189
+        # https://github.com/bitcoin/bitcoin/pull/34284
+        self.run_deprecated_mining_test()
 
 if __name__ == '__main__':
     IPCInterfaceTest(__file__).main()
