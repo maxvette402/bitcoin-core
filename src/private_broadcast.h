@@ -13,14 +13,16 @@
 #include <util/time.h>
 
 #include <optional>
+#include <string>
 #include <tuple>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 /**
  * Store a list of transactions to be broadcast privately. Supports the following operations:
  * - Add a new transaction
- * - Remove a transaction
+ * - Stop broadcasting a transaction
  * - Pick a transaction for sending to one recipient
  * - Query which transaction has been picked for sending to a given recipient node
  * - Mark that a given recipient node has confirmed receipt of a transaction
@@ -30,6 +32,12 @@
 class PrivateBroadcast
 {
 public:
+    /** Final outcome when private broadcasting stops:
+     * - CService: transaction was received back from the network from this peer address
+     * - std::string: private broadcasting was aborted with this reason
+     */
+    using StopOutcome = std::variant<CService, std::string>;
+
     /**
      * Add a transaction to the storage.
      * @param[in] tx The transaction to add.
@@ -40,14 +48,34 @@ public:
         EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
     /**
-     * Forget a transaction.
-     * @param[in] tx Transaction to forget.
+     * Stop broadcasting a transaction and mark as received back from the network.
+     *
+     * @param[in] tx Transaction to stop broadcasting.
+     * @param[in] received_from The peer address from which the transaction was received.
      * @retval !nullopt The number of times the transaction was sent and confirmed
-     * by the recipient (if the transaction existed and was removed).
-     * @retval nullopt The transaction was not in the storage.
+     * by the recipient (if the transaction existed and broadcasting was stopped).
+     * @retval nullopt The transaction was not in the storage, or was already stopped.
      */
-    std::optional<size_t> Remove(const CTransactionRef& tx)
-        EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    std::optional<size_t> StopBroadcasting(const CTransactionRef& tx, const CService& received_from)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
+    {
+        return StopBroadcastingImpl(tx, StopOutcome{received_from});
+    }
+
+    /**
+     * Stop broadcasting a transaction and mark as aborted.
+     *
+     * @param[in] tx Transaction to stop broadcasting.
+     * @param[in] aborted Message describing why private broadcasting was aborted.
+     * @retval !nullopt The number of times the transaction was sent and confirmed
+     * by the recipient (if the transaction existed and broadcasting was stopped).
+     * @retval nullopt The transaction was not in the storage, or was already stopped.
+     */
+    std::optional<size_t> StopBroadcasting(const CTransactionRef& tx, std::string&& aborted)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
+    {
+        return StopBroadcastingImpl(tx, StopOutcome{std::move(aborted)});
+    }
 
     /**
      * Pick the transaction with the fewest send attempts, and confirmations,
@@ -98,6 +126,21 @@ public:
         EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
 private:
+    /**
+     * Stop broadcasting a transaction. Shared implementation for the public overloads.
+     *
+     * @param[in] tx Transaction to stop broadcasting.
+     * @param[in] outcome The final outcome of the transaction. A `CService` value means the
+     *                    transaction was received back from the network (and contains the peer
+     *                    address it was received from). A `std::string` value contains details
+     *                    about why private broadcasting was aborted.
+     * @retval !nullopt The number of times the transaction was sent and confirmed
+     * by the recipient (if the transaction existed and broadcasting was stopped).
+     * @retval nullopt The transaction was not in the storage, or was already stopped.
+     */
+    std::optional<size_t> StopBroadcastingImpl(const CTransactionRef& tx, StopOutcome&& outcome)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+
     /// Status of a transaction sent to a given node.
     struct SendStatus {
         const NodeId nodeid; /// Node to which the transaction will be sent (or was sent).
