@@ -30,6 +30,7 @@
 #include <validation.h>
 #include <validationinterface.h>
 
+#include <algorithm>
 #include <cassert>
 #include <compare>
 #include <cstdint>
@@ -234,8 +235,17 @@ void BaseIndex::Sync()
             }
 
             BlockBatch block_batch;
-            block_batch.start_index = WITH_LOCK(cs_main, return NextSyncBlock(pindex, m_chainstate->m_chain));
-            block_batch.end_index = block_batch.start_index;
+            {
+                LOCK(cs_main);
+                block_batch.start_index = NextSyncBlock(pindex, m_chainstate->m_chain);
+                if (block_batch.start_index) {
+                    const int start_height = block_batch.start_index->nHeight;
+                    const int tip_height = m_chainstate->m_chain.Height();
+                    // Compute the last height in the batch without exceeding the chain tip
+                    const int batch_end_height = std::min(start_height + m_num_blocks_batch - 1, tip_height);
+                    block_batch.end_index = m_chainstate->m_chain[batch_end_height];
+                }
+            }
 
             // If pindex_next is null, it means pindex is the chain tip, so
             // commit data indexed so far.
@@ -261,7 +271,6 @@ void BaseIndex::Sync()
                 return;
             }
 
-            // For now, process a single block at time
             if (!ProcessBlocks(block_batch.start_index, block_batch.end_index)) return; // error logged internally
 
             // Update last processed block for next round
