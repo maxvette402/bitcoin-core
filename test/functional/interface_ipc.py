@@ -5,6 +5,7 @@
 """Test the IPC (multiprocess) interface."""
 import asyncio
 import inspect
+import time
 from contextlib import asynccontextmanager, AsyncExitStack
 from dataclasses import dataclass
 from io import BytesIO
@@ -13,12 +14,15 @@ import shutil
 from test_framework.blocktools import NULL_OUTPOINT
 from test_framework.messages import (
     CBlock,
+    CBlockHeader,
     CTransaction,
     CTxIn,
     CTxOut,
     CTxInWitness,
-    ser_uint256,
     COIN,
+    ser_uint256,
+    from_hex,
+    msg_headers,
 )
 from test_framework.script import (
     CScript,
@@ -27,9 +31,11 @@ from test_framework.script import (
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import (
     assert_equal,
-    assert_not_equal,
+    assert_greater_than_or_equal,
+    assert_not_equal
 )
 from test_framework.wallet import MiniWallet
+from test_framework.p2p import P2PInterface
 from typing import Optional
 
 # Stores the result of getCoinbaseTx()
@@ -59,7 +65,7 @@ async def destroying(obj, ctx):
 
 async def create_block_template(mining, stack, ctx, opts):
     """Call mining.createNewBlock() and return template, then call template.destroy() when stack exits."""
-    return await stack.enter_async_context(destroying((await mining.createNewBlock(opts)).result, ctx))
+    return await stack.enter_async_context(destroying((await mining.createNewBlock(ctx, opts, cooldown=True)).result, ctx))
 
 async def wait_next_template(template, stack, ctx, opts):
     """Call template.waitNext() and return template, then call template.destroy() when stack exits."""
@@ -189,6 +195,18 @@ class IPCInterfaceTest(BitcoinTestFramework):
             echo.destroy(ctx)
         asyncio.run(capnp.run(async_routine()))
 
+    def run_deprecated_mining_test(self):
+        self.log.info("Running deprecated mining interface test")
+        async def async_routine():
+            ctx, init = await self.make_capnp_init_ctx()
+            self.log.debug("Calling deprecated makeMiningV2 should raise an error")
+            try:
+                await init.makeMiningV2()
+                assert False, "Expected an exception"
+            except capnp.KjException as e:
+                assert "Old mining interface" in str(e)
+        asyncio.run(capnp.run(async_routine()))
+
     async def build_coinbase_test(self, template, ctx, miniwallet):
         self.log.debug("Build coinbase transaction using getCoinbaseTx()")
         assert template is not None
@@ -275,20 +293,56 @@ class IPCInterfaceTest(BitcoinTestFramework):
             assert_equal(oldblockref.hash, newblockref.hash)
             assert_equal(oldblockref.height, newblockref.height)
 
+            self.log.debug("interrupt() should abort waitTipChanged()")
+            async def wait_for_tip():
+                long_timeout = 60000.0  # 1 minute
+                result = (await mining.waitTipChanged(ctx, newblockref.hash, long_timeout)).result
+                # Unlike a timeout, interrupt() returns an empty BlockRef.
+                assert_equal(len(result.hash), 0)
+            await wait_and_do(wait_for_tip(), mining.interrupt())
+
             async with AsyncExitStack() as stack:
-                self.log.debug("Create a template")
                 opts = self.capnp_modules['mining'].BlockCreateOptions()
                 opts.useMempool = True
                 opts.blockReservedWeight = 4000
                 opts.coinbaseOutputMaxAdditionalSigops = 0
+
+                self.log.debug("createNewBlock() should wait if tip is still updating")
+                self.disconnect_nodes(0, 1)
+                node1_block_hash = self.generate(self.nodes[1], 1, sync_fun=self.no_op)[0]
+                header = from_hex(CBlockHeader(), self.nodes[1].getblockheader(node1_block_hash, False))
+                header_only_peer = self.nodes[0].add_p2p_connection(P2PInterface())
+                header_only_peer.send_and_ping(msg_headers([header]))
+                start = time.time()
+                async with destroying((await mining.createNewBlock(ctx, opts, cooldown=True)).result, ctx):
+                    pass
+                # Lower-bound only: a heavily loaded CI host might still exceed 0.9s
+                # even without the cooldown, so this can miss regressions but avoids
+                # spurious failures.
+                assert_greater_than_or_equal(time.time() - start, 0.9)
+
+                self.log.debug("interrupt() should abort createNewBlock() during cooldown")
+                async def create_block():
+                    result = await mining.createNewBlock(ctx, opts, cooldown=True)
+                    # interrupt() causes createNewBlock to return nullptr
+                    assert_equal(result._has("result"), False)
+
+                await wait_and_do(create_block(), mining.interrupt())
+
+                header_only_peer.peer_disconnect()
+                self.connect_nodes(0, 1)
+                self.sync_all()
+
+                self.log.debug("Create a template")
                 template = await create_block_template(mining, stack, ctx, opts)
 
                 self.log.debug("Test some inspectors of Template")
                 header = (await template.getBlockHeader(ctx)).result
                 assert_equal(len(header), block_header_size)
                 block = await self.parse_and_deserialize_block(template, ctx)
-                assert_equal(ser_uint256(block.hashPrevBlock), newblockref.hash)
-                assert len(block.vtx) >= 1
+                current_tip = self.nodes[0].getbestblockhash()
+                assert_equal(ser_uint256(block.hashPrevBlock), ser_uint256(int(current_tip, 16)))
+                assert_greater_than_or_equal(len(block.vtx), 1)
                 txfees = await template.getTxFees(ctx)
                 assert_equal(len(txfees.result), 0)
                 txsigops = await template.getTxSigops(ctx)
@@ -344,7 +398,7 @@ class IPCInterfaceTest(BitcoinTestFramework):
 
             current_block_height = self.nodes[0].getchaintips()[0]["height"]
             check_opts = self.capnp_modules['mining'].BlockCheckOptions()
-            async with destroying((await mining.createNewBlock(opts)).result, ctx) as template:
+            async with destroying((await mining.createNewBlock(ctx, opts, cooldown=True)).result, ctx) as template:
                 block = await self.parse_and_deserialize_block(template, ctx)
                 balance = miniwallet.get_balance()
                 coinbase = await self.build_coinbase_test(template, ctx, miniwallet)
@@ -356,7 +410,7 @@ class IPCInterfaceTest(BitcoinTestFramework):
                 self.log.debug("Submit a block with a bad version")
                 block.nVersion = 0
                 block.solve()
-                check = await mining.checkBlock(block.serialize(), check_opts)
+                check = await mining.checkBlock(ctx, block.serialize(), check_opts)
                 assert_equal(check.result, False)
                 assert_equal(check.reason, "bad-version(0x00000000)")
                 submitted = (await template.submitSolution(ctx, block.nVersion, block.nTime, block.nNonce, coinbase.serialize())).result
@@ -366,7 +420,7 @@ class IPCInterfaceTest(BitcoinTestFramework):
                 block.solve()
 
                 self.log.debug("First call checkBlock()")
-                block_valid = (await mining.checkBlock(block.serialize(), check_opts)).result
+                block_valid = (await mining.checkBlock(ctx, block.serialize(), check_opts)).result
                 assert_equal(block_valid, True)
 
                 # The remote template block will be mutated, capture the original:
@@ -398,7 +452,7 @@ class IPCInterfaceTest(BitcoinTestFramework):
             miniwallet.rescan_utxos()
             assert_equal(miniwallet.get_balance(), balance + 1)
             self.log.debug("Check block should fail now, since it is a duplicate")
-            check = await mining.checkBlock(block.serialize(), check_opts)
+            check = await mining.checkBlock(ctx, block.serialize(), check_opts)
             assert_equal(check.result, False)
             assert_equal(check.reason, "inconclusive-not-best-prevblk")
 
@@ -407,6 +461,12 @@ class IPCInterfaceTest(BitcoinTestFramework):
     def run_test(self):
         self.run_echo_test()
         self.run_mining_test()
+
+        # Run at the end: the exception triggers a disconnect which causes a race
+        # in libmultiprocess thread cleanup. See:
+        # https://github.com/bitcoin-core/libmultiprocess/issues/189
+        # https://github.com/bitcoin/bitcoin/pull/34284
+        self.run_deprecated_mining_test()
 
 if __name__ == '__main__':
     IPCInterfaceTest(__file__).main()
