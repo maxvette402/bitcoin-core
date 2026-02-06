@@ -532,6 +532,7 @@ class WalletSendTest(BitcoinTestFramework):
 
         # Check tx creation size limits
         self.test_weight_limits()
+        self.test_fee_sniping_respects_input_locktime()
 
     def test_weight_limits(self):
         self.log.info("Test weight limits")
@@ -563,6 +564,35 @@ class WalletSendTest(BitcoinTestFramework):
 
         self.nodes[1].unloadwallet("test_weight_limits")
 
+    def test_fee_sniping_respects_input_locktime(self):
+        self.log.info("Test that send sets the anti-fee-sniping locktime no lower than any input locktime")
+        self.nodes[1].createwallet("test_fee_sniping")
+        wallet = self.nodes[1].get_wallet_rpc("test_fee_sniping")
+        tip_height = self.nodes[0].getblockcount()
+        # Create a parent transaction with an explicit backdated nLockTime
+        parent_nlocktime = tip_height - 80
+        self.nodes[0].send(outputs=[{wallet.getnewaddress(): 100}], locktime=parent_nlocktime)
+        self.sync_mempools()
+        # Create child transactions until we observe a backdated nLockTime.
+        # Backdating happens randomly, so retry until the locktime is less than
+        # the current block height.
+        utxos = wallet.listunspent(0, 0)
+        child_nlocktime = tip_height
+        # We keep track of the amount to send, so that at each loop we send a bit less, paying more in fees
+        # and replacing the previous transaction
+        amount_to_send = 99
+        while child_nlocktime == tip_height:
+            child_txid = wallet.send([{wallet.getnewaddress(): amount_to_send}], inputs=utxos)["txid"]
+            child_nlocktime = wallet.gettransaction(txid=child_txid, verbose=True)["decoded"]["locktime"]
+            # Child nlocktime should be within 100 blocks of tip
+            assert_greater_than_or_equal(child_nlocktime, tip_height - 100)
+            # Decrease the output amount so the next attempt pays a higher fee
+            # and replaces this transaction.
+            amount_to_send -= 1
+            assert_not_equal(amount_to_send, 0, error_message="RPC call send() did not produce a backdated nLockTime")
+        # Child nlocktime should be >= parent nlocktime
+        assert_greater_than_or_equal(child_nlocktime, parent_nlocktime)
+        self.nodes[1].unloadwallet("test_fee_sniping")
 
 if __name__ == '__main__':
     WalletSendTest(__file__).main()

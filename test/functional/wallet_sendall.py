@@ -12,6 +12,7 @@ from test_framework.util import (
     assert_equal,
     assert_greater_than,
     assert_greater_than_or_equal,
+    assert_not_equal,
     assert_raises_rpc_error,
 )
 
@@ -453,6 +454,33 @@ class SendallTest(BitcoinTestFramework):
         utxos[0]["sequence"] = SEQUENCE_FINAL
         txid = self.wallet.sendall(recipients=[self.remainder_target], inputs=utxos)["txid"]
         assert_equal(self.wallet.gettransaction(txid=txid, verbose=True)["decoded"]["locktime"], 0)
+
+        self.log.info("Test sendall sets the anti-fee-sniping locktime no lower than any input locktime")
+        # Create 100 parent transactions, all with the same explicit backdated nLockTime.
+        # This avoids relying on the random anti fee sniping behavior and provides
+        # several inputs to spend from.
+        num_parents = 100
+        self.add_utxos([1] * num_parents)
+        tip_height = self.nodes[0].getblockcount()
+        parent_nlocktime = tip_height - 80
+        for _ in range(num_parents):
+            self.wallet.send(outputs=[{self.wallet.getnewaddress(): 0.9}], locktime=parent_nlocktime)
+        # Spend parent inputs one by one until we observe a backdated
+        # nLockTime on a child transaction. Backdating happens randomly due
+        # to the anti fee sniping logic, so retry until the locktime is less
+        # than the current block height.
+        parent_utxos = self.wallet.listunspent(0, 0)
+        child_nlocktime = tip_height
+        utxo_index = 0
+        while child_nlocktime == tip_height:
+            child_txid = self.wallet.sendall(recipients=[self.remainder_target], inputs=[parent_utxos[utxo_index]])["txid"]
+            child_nlocktime = self.wallet.gettransaction(txid=child_txid, verbose=True)["decoded"]["locktime"]
+            # Child nlocktime should be within 100 blocks of tip
+            assert_greater_than_or_equal(child_nlocktime, self.nodes[0].getblockcount() - 100)
+            utxo_index += 1
+            assert_not_equal(utxo_index, num_parents, error_message="RPC call sendall() did not produce a backdated nLockTime")
+        # Child nlocktime should be >= parent nlocktime
+        assert_greater_than_or_equal(child_nlocktime, parent_nlocktime)
 
     # This tests needs to be the last one otherwise @cleanup will fail with "Transaction too large" error
     def sendall_fails_with_transaction_too_large(self):
