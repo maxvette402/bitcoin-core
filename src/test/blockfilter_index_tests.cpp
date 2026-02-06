@@ -326,7 +326,7 @@ public:
     bool AllowPrune() const override { return false; }
     BaseIndex::DB& GetDB() const override { return *m_db; }
 
-    bool CustomAppend(const interfaces::BlockInfo& block) override
+    bool CustomAppend(CDBBatch& db_batch, const interfaces::BlockInfo& block) override
     {
         // Simulate a delay so new blocks can get connected during the initial sync
         if (block.height == m_blocking_height) m_blocker.wait();
@@ -350,6 +350,7 @@ BOOST_FIXTURE_TEST_CASE(index_reorg_crash, BuildChainTestingSetup)
     int blocking_height = WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip()->nHeight);
 
     IndexReorgCrash index(interfaces::MakeChain(m_node), blocker, blocking_height);
+    index.SetProcessingBatchSize(1);
     BOOST_REQUIRE(index.Init());
     BOOST_REQUIRE(index.StartBackgroundSync());
 
