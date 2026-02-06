@@ -18,6 +18,10 @@
 #include <script/script_error.h>
 #include <script/signingprovider.h>
 
+#ifndef WIN32
+#include <pthread.h>
+#endif
+
 #include <algorithm>
 #include <cstdint>
 #include <string>
@@ -728,24 +732,101 @@ BOOST_AUTO_TEST_CASE(fixed_tests)
 }
 
 // Confirm that ~Node(), Node::Clone() and operator=(Node&&) are stack-safe.
-BOOST_AUTO_TEST_CASE(node_deep_destruct)
+// This is done through spawning a child thread with reduced stack space and
+// adapting the depth of the Miniscript node tree dynamically in order to
+// overflow the stack for naive implementations of the functions above.
+BOOST_AUTO_TEST_CASE(node_stress_stack)
 {
     using miniscript::internal::NoDupCheck;
     using miniscript::Fragment;
     using NodeU32 = miniscript::Node<uint32_t>;
 
-    constexpr auto ctx{miniscript::MiniscriptContext::P2WSH};
+    const auto compute_depth{[] (const NodeU32& node) -> size_t {
+        size_t depth{0};
+        for (const auto* n{&node}; !n->Subs().empty(); n = &n->Subs().front()) {
+            ++depth;
+        }
+        return depth;
+    }};
 
-    NodeU32 root{NoDupCheck{}, ctx, Fragment::JUST_1};
-    for (uint32_t i{0}; i < 200'000; ++i) {
-        root = NodeU32{NoDupCheck{}, ctx, Fragment::WRAP_S, Vector(std::move(root))};
-    }
-    BOOST_CHECK_EQUAL(root.ScriptSize(), 200'001);
+#ifdef WIN32
+    // Typical Windows minimum stack size.
+    constexpr size_t requested_stack_size{64 * 1024};
+#else
+    // POSIX threads allow us to specify a small stack-size.
+    const long stack_min_size{PTHREAD_STACK_MIN};
+    assert(stack_min_size > 0);
+    // Alpine CI's minimum stack was too extreme - force it to at least 4 KiB.
+    const size_t requested_stack_size(std::max(stack_min_size, 4 * 1024L));
+#endif
 
-    auto clone{root.Clone()};
-    BOOST_CHECK_EQUAL(clone.ScriptSize(), root.ScriptSize());
+    struct Param {
+        const std::function<size_t(NodeU32&)>& compute_depth;
+        const size_t requested_depth;
+        size_t root_depth{0};
+        size_t clone_depth{0};
+        size_t moved_root_depth{0};
+    } param {
+        .compute_depth = compute_depth,
+        .requested_depth = requested_stack_size + 1, // Try to provoke stack-overflow.
+    };
 
-    clone = std::move(root);
+    const auto test_func{[] (void* p) -> void* {
+        auto& param{*reinterpret_cast<Param*>(p)};
+
+        constexpr auto ctx{miniscript::MiniscriptContext::TAPSCRIPT};
+        NodeU32 root{NoDupCheck{}, ctx, Fragment::JUST_1};
+        for (size_t i{0}; i < param.requested_depth; ++i) {
+            root = NodeU32{NoDupCheck{}, ctx, Fragment::WRAP_N, Vector(std::move(root))};
+        }
+        param.root_depth = param.compute_depth(root);
+
+        auto clone{root.Clone()};
+        param.clone_depth = param.compute_depth(clone);
+
+        clone = std::move(root);
+        param.moved_root_depth = param.compute_depth(clone);
+        return nullptr;
+    }};
+
+    // Run child thread.
+#ifdef WIN32
+    struct Win32Param {
+        Param& generic_param;
+        const std::function<void*(void*)>& test_func;
+        const size_t requested_stack_size;
+    } win32_param {
+        .generic_param = param,
+        .test_func = test_func,
+        .requested_stack_size = requested_stack_size,
+    };
+    const HANDLE thread{CreateThread(nullptr, /*dwStackSize=*/requested_stack_size, [] (LPVOID param) -> DWORD {
+        auto& win32_param{*reinterpret_cast<Win32Param*>(param)};
+
+        // Verify stack size request was honored.
+        ULONG_PTR low{}, high{};
+        GetCurrentThreadStackLimits(&low, &high);
+        assert(win32_param.requested_stack_size == high - low);
+
+        win32_param.test_func(&win32_param.generic_param);
+        return 0;
+    }, &win32_param, /*dwCreationFlags=*/STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr)};
+    BOOST_REQUIRE_NE(thread, nullptr);
+    WaitForSingleObject(thread, INFINITE);
+#else
+    pthread_attr_t attr;
+    BOOST_REQUIRE_EQUAL(pthread_attr_init(&attr), EXIT_SUCCESS);
+    BOOST_REQUIRE_EQUAL(pthread_attr_setstacksize(&attr, requested_stack_size), EXIT_SUCCESS);
+    pthread_t thread;
+    BOOST_REQUIRE_EQUAL(pthread_create(&thread, &attr, test_func, &param), EXIT_SUCCESS);
+    BOOST_REQUIRE_EQUAL(pthread_join(thread, nullptr), EXIT_SUCCESS);
+    BOOST_CHECK_EQUAL(pthread_attr_destroy(&attr), EXIT_SUCCESS);
+#endif
+
+    // Check outside of child thread to avoid TSAN issues.
+    BOOST_CHECK_EQUAL(param.root_depth, param.requested_depth);
+    BOOST_CHECK_EQUAL(param.clone_depth, param.requested_depth);
+    BOOST_CHECK_EQUAL(param.moved_root_depth, param.requested_depth);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
