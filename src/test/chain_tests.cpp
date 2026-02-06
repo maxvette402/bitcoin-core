@@ -82,4 +82,21 @@ BOOST_AUTO_TEST_CASE(chain_test)
     }
 }
 
+BOOST_AUTO_TEST_CASE(cchain_contains_next_test)
+{
+    CBlockIndex block0, block1;
+    block0.nHeight = 0;
+    block1.nHeight = 1;
+    block1.pprev = &block0;
+
+    CChain chain;
+    chain.SetTip(block1);
+
+    BOOST_CHECK(chain.Contains(&block0));
+    BOOST_CHECK_EQUAL(chain.Next(&block0), &block1);
+
+    BOOST_CHECK(chain.Contains(&block1));
+    BOOST_CHECK_EQUAL(chain.Next(&block1), nullptr);  // chain tip has no next block, returns nullptr
+}
+
 BOOST_AUTO_TEST_SUITE_END()
